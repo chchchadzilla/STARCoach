@@ -202,7 +202,9 @@ class AdminCog(commands.Cog):
             await ctx.send("❌ Voice cog not loaded.")
             return
 
-        analysis = await voice_cog.analysis.analyze_transcript(transcript)
+        # Uses the user's current practice setup, which may be newer than the session
+        profile = await self.bot.db.get_profile(interview["applicant_id"])
+        analysis = await voice_cog.analysis.analyze_transcript(transcript, profile)
 
         if not analysis:
             await ctx.send("❌ Analysis failed.")

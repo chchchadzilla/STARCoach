@@ -13,6 +13,8 @@ from typing import Optional
 
 import aiohttp
 
+from src.utils.intake import build_analysis_context
+
 logger = logging.getLogger("starcoach.analysis")
 
 # STAR Coaching Analysis Prompt
@@ -42,7 +44,7 @@ Score these dimensions (1-10 each):
 5. **Overall Structure** (1-10): How naturally do they organize their answers in STAR format?
 6. **Storytelling** (1-10): Are their answers engaging, concise, and memorable?
 
-**TRANSCRIPT:**
+{role_context}**TRANSCRIPT:**
 {transcript}
 
 **COACHING STANDARD:**
@@ -104,13 +106,15 @@ class AnalysisService:
         if not self.openrouter_key:
             logger.warning("OPENROUTER_API_KEY not set - coaching analysis unavailable")
 
-    async def analyze_transcript(self, transcript: str) -> Optional[dict]:
+    async def analyze_transcript(self, transcript: str, profile: Optional[dict] = None) -> Optional[dict]:
         """
         Analyze a practice transcript and return coaching feedback.
-        
+
         Args:
             transcript: Full practice transcript with speaker labels
-            
+            profile: The user's practice profile (role, job posting, background).
+                When given, the coaching is tailored to that role.
+
         Returns:
             Coaching analysis result dict or None
         """
@@ -119,7 +123,7 @@ class AnalysisService:
             return None
 
         logger.info("Analyzing transcript via OpenRouter...")
-        result = await self._analyze_openrouter(transcript)
+        result = await self._analyze_openrouter(transcript, profile)
         
         if result:
             logger.info("STAR coaching analysis successful")
@@ -128,7 +132,15 @@ class AnalysisService:
         logger.error("Analysis failed")
         return None
 
-    async def _analyze_openrouter(self, transcript: str) -> Optional[dict]:
+    @staticmethod
+    def build_prompt(transcript: str, profile: Optional[dict] = None) -> str:
+        """Fill in the analysis prompt, with the role section when a profile is given."""
+        return ANALYSIS_PROMPT.format(
+            role_context=build_analysis_context(profile),
+            transcript=transcript,
+        )
+
+    async def _analyze_openrouter(self, transcript: str, profile: Optional[dict] = None) -> Optional[dict]:
         """Analyze transcript using OpenRouter API with retry logic."""
         if not self.openrouter_key:
             logger.error("OpenRouter API key not configured")
@@ -138,7 +150,7 @@ class AnalysisService:
         
         for attempt in range(max_retries):
             try:
-                prompt = ANALYSIS_PROMPT.format(transcript=transcript)
+                prompt = self.build_prompt(transcript, profile)
 
                 async with aiohttp.ClientSession() as session:
                     payload = {

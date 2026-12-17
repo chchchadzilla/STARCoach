@@ -2,7 +2,10 @@
 # Install with: pip install -r requirements.txt
 
 # Discord (using py-cord for voice recording support)
-py-cord[voice]>=2.6.0
+# Pinned to the upstream commit that fixes voice receive under Discord's DAVE
+# encryption (Pycord PR #3159, merged 2026-12-07). py-cord 2.8.1 on PyPI cannot
+# record. Go back to a normal PyPI pin once a release after 2.8.1 is out.
+py-cord[voice] @ git+https://github.com/Pycord-Development/pycord@60cd4ad1ad944118fda873114b1d7e131d1d8752
 PyNaCl>=1.5.0  # Required for voice support
 
 # Environment & Configuration
