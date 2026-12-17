@@ -60,7 +60,16 @@ class Database:
                     FOREIGN KEY (interview_id) REFERENCES interviews(id)
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_interviews_guild 
+                CREATE TABLE IF NOT EXISTS practice_profiles (
+                    user_id INTEGER PRIMARY KEY,
+                    target_role TEXT,
+                    interviewer_persona TEXT,
+                    job_posting TEXT,
+                    background TEXT,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_interviews_guild
                     ON interviews(guild_id);
                 CREATE INDEX IF NOT EXISTS idx_interviews_applicant 
                     ON interviews(applicant_id);
@@ -316,6 +325,53 @@ class Database:
                 "interview_ready_count": ready_count,
                 "readiness_rate": (ready_count / total * 100) if total > 0 else 0,
             }
+
+    async def get_profile(self, user_id: int) -> Optional[dict]:
+        """Get a user's practice profile (role, persona, job posting, background)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                "SELECT * FROM practice_profiles WHERE user_id = ?",
+                (user_id,),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def save_profile(self, user_id: int, profile: dict) -> None:
+        """Create or replace a user's practice profile."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO practice_profiles
+                (user_id, target_role, interviewer_persona, job_posting, background, updated_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    target_role = excluded.target_role,
+                    interviewer_persona = excluded.interviewer_persona,
+                    job_posting = excluded.job_posting,
+                    background = excluded.background,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    user_id,
+                    profile.get("target_role"),
+                    profile.get("interviewer_persona"),
+                    profile.get("job_posting"),
+                    profile.get("background"),
+                ),
+            )
+            await db.commit()
+            logger.info(f"Saved practice profile for user {user_id}")
+
+    async def delete_profile(self, user_id: int) -> bool:
+        """Delete a user's practice profile."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "DELETE FROM practice_profiles WHERE user_id = ?",
+                (user_id,),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
 
     async def delete_interview(self, interview_id: int) -> bool:
         """Delete a practice session and its analysis."""

@@ -28,8 +28,12 @@ from src.services.transcription import TranscriptionService
 from src.services.analysis import AnalysisService
 from src.services.tts import get_tts_service
 from src.utils.embeds import create_report_embeds
+from src.utils.intake import IntakeView, build_profile_context, profile_summary
 
 logger = logging.getLogger("starcoach.voice")
+
+# Discord voice is decoded to 48 kHz, 16-bit, stereo PCM
+PCM_BYTES_PER_SECOND = 48000 * 2 * 2
 
 # STAR Coach system prompt template
 INTERVIEWER_SYSTEM_PROMPT_TEMPLATE = """CRITICAL RULES - READ FIRST:
@@ -218,9 +222,16 @@ def load_interview_config() -> str:
 - The user is practicing for real interviews, be encouraging and helpful"""
 
 
-def get_system_prompt() -> str:
-    """Build the full system prompt with custom config."""
-    community_context = load_interview_config()
+def get_system_prompt(profile: Optional[dict] = None, display_name: str = "the candidate") -> str:
+    """Build the full system prompt.
+
+    A user's own practice profile (from the setup form) takes the place of
+    the shared interview-config.md.
+    """
+    if profile:
+        community_context = build_profile_context(profile, display_name)
+    else:
+        community_context = load_interview_config()
     return INTERVIEWER_SYSTEM_PROMPT_TEMPLATE.format(community_context=community_context)
 
 
@@ -247,6 +258,8 @@ class InterviewSession:
         self.conversation_history: list[dict] = []
         self.is_active = True
         self.is_speaking = False
+        self.interrupted = False  # user barged in; the live recording holds their speech
+        self.profile: Optional[dict] = None  # role, job posting, background for this session
         self.interview_complete = False
         
         # Transcript for final coaching analysis
@@ -272,6 +285,15 @@ class VoiceCog(commands.Cog):
         self.silence_threshold = 0.8      # seconds of silence before processing (was 1.5)
         self.check_interval = 0.05        # poll interval for audio size changes (was 0.2)
         self.min_speech_duration = 0.3    # ignore ultra-short noise bursts
+
+        # Barge-in: seconds of continuous user speech that cut the coach off
+        # mid-sentence. Set BARGE_IN_SECONDS=0 to disable (e.g. if speaker echo
+        # keeps interrupting the coach).
+        self.barge_in_seconds = float(os.getenv("BARGE_IN_SECONDS", "0.4"))
+        self.barge_in_gap = 0.3           # pause that resets the barge-in count
+
+        # How long to wait for a first-time user to fill in the setup form
+        self.intake_timeout = float(os.getenv("INTAKE_TIMEOUT_SECONDS", "300"))
         
         # OpenRouter settings
         self.openrouter_key = os.getenv("OPENROUTER_API_KEY")
@@ -359,13 +381,34 @@ class VoiceCog(commands.Cog):
         """Run the STAR practice conversation loop."""
         try:
             await asyncio.sleep(2)
-            
+
+            # What are they interviewing for? Use their saved setup, or ask now.
+            profile = None
+            try:
+                profile = await self.bot.db.get_profile(session.applicant.id)
+            except Exception as e:
+                logger.error(f"Failed to load practice profile: {e}")
+
+            greeted = False
+            if not profile:
+                profile = await self._run_intake(session)
+                greeted = True
+
+            if not session.is_active:
+                return
+
+            session.profile = profile  # also tailors the coaching report
+
             # Initialize conversation with STAR coach system prompt
-            system_prompt = get_system_prompt()
+            system_prompt = get_system_prompt(profile, session.applicant.display_name)
             session.conversation_history = [
                 {"role": "system", "content": system_prompt}
             ]
-            
+            logger.info(
+                "Practice tailored to: %s",
+                (profile.get("target_role") or "(no role given)")[:80] if profile else "general practice (no setup)",
+            )
+
             # Pre-allocate interview ID so we can display it throughout the session
             try:
                 session.interview_id = await self.bot.db.create_interview(
@@ -380,8 +423,11 @@ class VoiceCog(commands.Cog):
                 logger.error(f"Failed to pre-allocate interview ID: {e}")
             
             # === INTRODUCTION ===
+            role = (profile or {}).get("target_role", "") if profile and not profile.get("spoken") else ""
+            practice_for = f" for {role}" if role and len(role) <= 80 else ""
+            opening = "Okay!" if greeted else f"Hey {session.applicant.display_name}!"
             intro_message = (
-                f"Hey {session.applicant.display_name}! Welcome to your STAR interview practice session. "
+                f"{opening} Welcome to your STAR interview practice session{practice_for}. "
                 f"I'm going to ask you some behavioral interview questions, and I'll help you "
                 f"structure your answers using the STAR method: Situation, Task, Action, and Result. "
                 f"Take your time with each answer, and I'll coach you along the way. Ready? Let's go!"
@@ -430,7 +476,7 @@ class VoiceCog(commands.Cog):
                 
                 else:
                     if len(session.conversation_history) < 4:
-                        await self._speak_and_display(session, "Take your time! Think of a specific example from your experience.", add_to_transcript=False)
+                        await self._speak_and_display(session, "Take your time! Think of a specific example from your experience.", add_to_transcript=False, keep_listening=True)
             
             # Practice complete
             if session.is_active:
@@ -455,6 +501,96 @@ class VoiceCog(commands.Cog):
         finally:
             await self._cleanup_session(session)
 
+    async def _run_intake(self, session: InterviewSession) -> Optional[dict]:
+        """Ask a first-time user what they're interviewing for.
+
+        Posts the setup form button in the voice channel's chat and waits for
+        whichever comes first: the form being saved, the role said out loud,
+        "Skip", or the time limit. Returns a profile, or None for general practice.
+        """
+        name = session.applicant.display_name
+        view = IntakeView(self.bot.db, owner_id=session.applicant.id, allow_skip=True, timeout=self.intake_timeout + 60)
+
+        prompt_text = (
+            f"{session.applicant.mention} before we start, tell me what you're practicing for.\n"
+            "Press **Set up my interview** to give me the role, the job posting and your "
+            "background or resume. I'll save it for next time. Only you and this bot see what you enter."
+        )
+        posted = None
+        for destination in (session.channel, session.text_channel):
+            if destination is None:
+                continue
+            try:
+                posted = await destination.send(prompt_text, view=view)
+                break
+            except Exception as e:
+                logger.warning(f"Could not post setup prompt in {destination}: {e}")
+
+        if posted is None:
+            logger.warning("Could not post the setup prompt anywhere, using general practice")
+            return None
+
+        where = "this channel's chat" if posted.channel.id == session.channel.id else f"the {posted.channel.name} channel"
+        await self._speak_and_display(
+            session,
+            f"Hey {name}! Before we start, I need to know what you're interviewing for. "
+            f"I posted a setup button in {where}. Press it to tell me the role, paste the job posting, "
+            f"and add your background or resume. Or just say the role out loud. Take your time, I'll wait.",
+            add_to_transcript=False,
+            keep_listening=True,
+        )
+
+        profile = None
+        form_done = asyncio.create_task(view.done.wait())
+        deadline = time.time() + self.intake_timeout
+        try:
+            while session.is_active and time.time() < deadline and not form_done.done():
+                listen = asyncio.create_task(self._record_until_silence(session))
+                await asyncio.wait({form_done, listen}, return_when=asyncio.FIRST_COMPLETED)
+
+                if form_done.done():
+                    # The form wins over anything half-heard
+                    listen.cancel()
+                    try:
+                        await listen
+                    except asyncio.CancelledError:
+                        pass
+                    self._stop_listening(session)
+                    break
+
+                spoken = listen.result()
+                # Once they've opened the form, wait for it rather than guess from stray speech
+                if spoken and len(spoken.split()) >= 2 and not view.form_opened:
+                    logger.info(f"Role given by voice: {spoken[:100]}")
+                    profile = {"target_role": spoken, "spoken": True}
+                    break
+                await asyncio.sleep(0.2)
+        finally:
+            form_done.cancel()
+
+        if view.done.is_set():
+            profile = view.profile  # None if they pressed Skip
+
+        try:
+            await posted.edit(view=None)
+        except Exception:
+            pass
+
+        if not session.is_active:
+            return None
+
+        if profile and profile.get("spoken"):
+            await self._speak_and_display(
+                session,
+                "Got it, thanks. You can add the job posting and your resume anytime by typing exclamation mark setup.",
+                add_to_transcript=False,
+            )
+        elif profile:
+            await self._speak_and_display(session, "Thanks, I've got your details.", add_to_transcript=False)
+        else:
+            await self._speak_and_display(session, "No problem, we'll do a general practice.", add_to_transcript=False)
+        return profile
+
     async def _record_until_silence(self, session: InterviewSession, short_timeout: bool = False) -> Optional[str]:
         """Record audio until silence is detected, then transcribe."""
         if not session.connection or session.is_speaking:
@@ -464,20 +600,24 @@ class VoiceCog(commands.Cog):
         no_response_timeout = 8.0 if short_timeout else 30.0
         
         try:
-            session.sink = discord.sinks.WaveSink()
-            session.connection.start_recording(
-                session.sink,
-                self._on_recording_done,
-                session.channel.id,
-            )
-            session.is_recording = True
-            session.last_audio_size = 0
+            # After a barge-in the recording is already running and holds the
+            # start of what the user said, so keep it instead of starting over.
+            carried = session.is_recording and session.interrupted
+            session.interrupted = False
+
+            if not carried:
+                self._stop_listening(session)
+                session.sink = discord.sinks.WaveSink()
+                session.connection.start_recording(session.sink)
+                session.is_recording = True
+
+            session.last_audio_size = self._get_audio_size(session) if carried else 0
             session.silence_start = None
-            
+
             logger.debug("Started recording, waiting for speech...")
-            
-            has_received_audio = False
-            speech_start_time = None
+
+            has_received_audio = carried
+            speech_start_time = (time.time() - self.barge_in_seconds) if carried else None
             
             while session.is_active and session.is_recording:
                 await asyncio.sleep(self.check_interval)
@@ -541,15 +681,39 @@ class VoiceCog(commands.Cog):
                 session.is_recording = False
             return None
 
+    def _start_listening(self, session: InterviewSession) -> bool:
+        """Start recording if not already recording. Returns whether recording is on."""
+        if session.is_recording:
+            return True
+        if not session.connection or not session.connection.is_connected():
+            return False
+        try:
+            session.sink = discord.sinks.WaveSink()
+            session.connection.start_recording(session.sink)
+            session.is_recording = True
+            return True
+        except Exception as e:
+            logger.error(f"Could not start listening for barge-in: {e}")
+            return False
+
+    def _stop_listening(self, session: InterviewSession):
+        """Stop any running recording and discard the barge-in state."""
+        if session.is_recording and session.connection:
+            try:
+                session.connection.stop_recording()
+            except Exception:
+                pass
+        session.is_recording = False
+        session.interrupted = False
+
     def _get_audio_size(self, session: InterviewSession) -> int:
         """Get total audio data size from sink."""
         if not session.sink or not session.sink.audio_data:
             return 0
         
         total = 0
-        for user_id, audio in session.sink.audio_data.items():
-            member = session.guild.get_member(user_id)
-            if member and member.bot:
+        for source, audio in list(session.sink.audio_data.items()):
+            if self._is_bot_source(session, source):
                 continue
             if audio.file:
                 audio.file.seek(0, 2)
@@ -562,19 +726,27 @@ class VoiceCog(commands.Cog):
             return None
         
         combined = io.BytesIO()
-        for user_id, audio in session.sink.audio_data.items():
-            member = session.guild.get_member(user_id)
-            if member and member.bot:
+        for source, audio in list(session.sink.audio_data.items()):
+            if self._is_bot_source(session, source):
                 continue
             if audio.file:
                 audio.file.seek(0)
                 combined.write(audio.file.read())
-        
+
         return combined.getvalue() if combined.tell() > 0 else None
 
-    async def _on_recording_done(self, sink, channel_id: int, *args):
-        """Callback when recording stops. Must be async for py-cord."""
-        pass
+    @staticmethod
+    def _is_bot_source(session: InterviewSession, source) -> bool:
+        """Whether a sink audio key belongs to a bot.
+
+        py-cord keys sink audio by user ID (<= 2.7) or by User/Member object
+        (voice-receive rewrite, > 2.8.1); the key can be None for an unknown speaker.
+        """
+        if source is None:
+            return False
+        if isinstance(source, int):
+            source = session.guild.get_member(source)
+        return bool(getattr(source, "bot", False))
 
     async def _get_llm_response(self, session: InterviewSession, is_initial: bool = False) -> Optional[str]:
         """Get a response from the LLM via OpenRouter (non-streaming, for backward compat)."""
@@ -724,8 +896,12 @@ class VoiceCog(commands.Cog):
         cleaned = cleaned.replace('[INTERVIEW_COMPLETE]', '')
         return cleaned.strip()
 
-    async def _speak_and_display(self, session: InterviewSession, text: str, add_to_transcript: bool = True):
-        """Speak the text via TTS and display in text channel."""
+    async def _speak_and_display(self, session: InterviewSession, text: str, add_to_transcript: bool = True, keep_listening: bool = False):
+        """Speak the text via TTS and display in text channel.
+
+        The user can cut the speech off by talking over it. With keep_listening,
+        what they said while interrupting is kept for the next _record_until_silence.
+        """
         if not text:
             return
         
@@ -748,11 +924,14 @@ class VoiceCog(commands.Cog):
         
         speech_text = self._clean_for_speech(text)
         
+        interrupted = False
         session.is_speaking = True
         try:
-            await self._speak(session, speech_text)
+            interrupted = await self._speak(session, speech_text)
         finally:
             session.is_speaking = False
+            if not (interrupted and keep_listening):
+                self._stop_listening(session)
 
     async def _stream_and_speak(self, session: InterviewSession, is_initial: bool = False) -> Optional[str]:
         """
@@ -764,32 +943,36 @@ class VoiceCog(commands.Cog):
         
         Returns the full response text, or None.
         """
-        sentences = []
         full_text = ""
-        first_sentence_spoken = False
-        
+        interrupted = False
+        stream = self._stream_llm_sentences(session, is_initial=is_initial)
+
         session.is_speaking = True
         try:
-            async for sentence in self._stream_llm_sentences(session, is_initial=is_initial):
+            # Speak each sentence as soon as it arrives, for low latency
+            async for sentence in stream:
                 full_text += sentence
-                sentences.append(sentence)
-                
-                # Speak the first sentence immediately for low latency
-                if not first_sentence_spoken:
-                    first_sentence_spoken = True
-                    # Send the embed to text channel with a placeholder
-                    # (we'll have the full text for transcript after)
-                    speech = self._clean_for_speech(sentence)
-                    if speech.strip():
-                        await self._speak(session, speech)
-                else:
-                    # Speak subsequent sentences as they arrive
-                    speech = self._clean_for_speech(sentence)
-                    if speech.strip():
-                        await self._speak(session, speech)
+                speech = self._clean_for_speech(sentence)
+                if speech.strip() and await self._speak(session, speech):
+                    interrupted = True
+                    break
         finally:
             session.is_speaking = False
-        
+            await stream.aclose()
+            if not interrupted:
+                self._stop_listening(session)
+
+        if interrupted:
+            logger.info("User barged in, coach stopped speaking")
+            # The stream was cut short, so it never recorded its own reply, and
+            # an end-of-interview marker no longer applies: the user has more to say.
+            full_text = full_text.replace("[INTERVIEW_COMPLETE]", "")
+            if full_text.strip():
+                session.conversation_history.append({
+                    "role": "assistant",
+                    "content": full_text.strip()
+                })
+
         if not full_text.strip():
             return None
         
@@ -811,15 +994,19 @@ class VoiceCog(commands.Cog):
         
         return full_text.strip()
 
-    async def _speak(self, session: InterviewSession, text: str):
-        """Speak text in the voice channel using TTS — streams directly via pipe."""
+    async def _speak(self, session: InterviewSession, text: str) -> bool:
+        """Speak text in the voice channel using TTS — streams directly via pipe.
+
+        Returns True if the user barged in and playback was cut off. The recording
+        is left running in that case, so their speech is not lost.
+        """
         if not session.connection or not session.connection.is_connected():
-            return
-        
+            return False
+
         try:
             audio_data = await self.tts.synthesize(text)
             if not audio_data:
-                return
+                return False
             
             # Stream MP3 bytes through FFmpeg via stdin pipe (no temp file)
             source = discord.FFmpegPCMAudio(
@@ -831,12 +1018,36 @@ class VoiceCog(commands.Cog):
                 session.connection.stop()
             
             session.connection.play(source)
-            
+
+            # Listen while speaking so the user can barge in
+            listening = self.barge_in_seconds > 0 and self._start_listening(session)
+            baseline = last_size = self._get_audio_size(session) if listening else 0
+            last_growth = None
+            needed = self.barge_in_seconds * PCM_BYTES_PER_SECOND
+
             while session.connection.is_playing():
                 await asyncio.sleep(0.05)
-                    
+                if not listening:
+                    continue
+
+                size = self._get_audio_size(session)
+                now = time.time()
+                if size > last_size:
+                    last_size = size
+                    last_growth = now
+                    if size - baseline >= needed:
+                        session.connection.stop()
+                        session.interrupted = True
+                        return True
+                elif last_growth is None or now - last_growth > self.barge_in_gap:
+                    # A pause: earlier audio was a cough or noise, start counting again
+                    baseline = size
+
+            return False
+
         except Exception as e:
             logger.error(f"Speech error: {e}")
+            return False
 
     async def _complete_interview(self, session: InterviewSession):
         """Process completed practice session - analyze and post coaching report."""
@@ -885,7 +1096,7 @@ class VoiceCog(commands.Cog):
         
         # Analyze with STAR coaching analysis
         logger.info("Running STAR coaching analysis...")
-        analysis = await self.analysis.analyze_transcript(transcript)
+        analysis = await self.analysis.analyze_transcript(transcript, session.profile)
         
         if not analysis:
             logger.error("Analysis failed - no result returned")
@@ -996,6 +1207,32 @@ class VoiceCog(commands.Cog):
             )
 
         await ctx.send("\n".join(lines))
+
+    @commands.command(name="setup")
+    async def setup_practice(self, ctx: commands.Context):
+        """Tell the coach what you're interviewing for (role, job posting, resume)."""
+        view = IntakeView(self.bot.db, owner_id=ctx.author.id)
+        await ctx.send(
+            f"{ctx.author.mention} press the button to tell me the role you're interviewing for, "
+            "the job posting and your background or resume. Only you and this bot see what you enter. "
+            "It applies from your next practice session.",
+            view=view,
+        )
+
+    @commands.command(name="myprofile")
+    async def show_profile(self, ctx: commands.Context):
+        """Show what the coach has saved about your interview (sizes only for long text)."""
+        profile = await self.bot.db.get_profile(ctx.author.id)
+        if not profile:
+            await ctx.send("📋 You haven't set up your interview yet. Use `!setup`.")
+            return
+        await ctx.send("📋 **Your practice setup:**\n" + profile_summary(profile))
+
+    @commands.command(name="clearprofile")
+    async def clear_profile(self, ctx: commands.Context):
+        """Delete your saved role, job posting and resume."""
+        deleted = await self.bot.db.delete_profile(ctx.author.id)
+        await ctx.send("🗑️ Your practice setup was deleted." if deleted else "📋 You have no saved practice setup.")
 
     @commands.command(name="testvoice")
     async def test_voice(self, ctx: commands.Context):
