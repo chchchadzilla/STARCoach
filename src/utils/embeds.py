@@ -28,6 +28,53 @@ def _field_char_count(name: str, value: str) -> int:
     return len(name) + len(value)
 
 
+# Discord's limits for one embed
+FIELD_VALUE_LIMIT = 1024
+FIELDS_PER_EMBED = 25
+
+
+def _split_long_text(text: str, limit: int = FIELD_VALUE_LIMIT) -> list[str]:
+    """Split text into pieces of at most `limit` characters without losing any.
+
+    Breaks at the last paragraph, line, sentence or word boundary that fits,
+    preferring the bigger kind of break; cuts mid-word only if there is none.
+    """
+    pieces: list[str] = []
+    rest = (text or "").strip()
+    while len(rest) > limit:
+        end = None
+        fallback = None
+        for separator, keep in (("\n\n", 0), ("\n", 0), (". ", 1), (" ", 0)):
+            cut = rest.rfind(separator, 0, limit)
+            if cut <= 0:
+                continue
+            if cut >= limit // 2:
+                end = cut + keep
+                break
+            if fallback is None:
+                fallback = cut + keep
+        if end is None:
+            end = fallback or limit
+        pieces.append(rest[:end].rstrip())
+        rest = rest[end:].lstrip()
+    if rest:
+        pieces.append(rest)
+    return pieces
+
+
+def _fit_fields(fields: list[tuple[str, str, bool]]) -> list[tuple[str, str, bool]]:
+    """Turn any field too long for Discord into numbered fields, dropping empty ones."""
+    fitted: list[tuple[str, str, bool]] = []
+    for name, value, inline in fields:
+        pieces = _split_long_text(value)
+        if len(pieces) == 1:
+            fitted.append((name, pieces[0], inline))
+        else:
+            for i, piece in enumerate(pieces, 1):
+                fitted.append((f"{name} ({i}/{len(pieces)})", piece, False))
+    return fitted
+
+
 def create_report_embeds(
     applicant: Any,
     analysis: dict,
@@ -38,8 +85,10 @@ def create_report_embeds(
     """
     Create STAR coaching report as one or more embeds (Part I / Part II).
     
-    Builds all fields, then distributes them across embeds so
-    none exceed Discord's 6000-char limit. No data is truncated.
+    Builds all fields, splits any that are too long for one Discord field,
+    then distributes them across embeds so none exceed Discord's limits
+    (1024 chars per field, 25 fields and 6000 chars per embed).
+    No data is truncated.
     
     Args:
         applicant: Discord member object
@@ -139,21 +188,7 @@ def create_report_embeds(
                 line += f"\n> {feedback}"
             breakdown_lines.append(line)
         
-        breakdown_text = "\n\n".join(breakdown_lines)
-        if len(breakdown_text) <= 1024:
-            fields.append(("📝 Answer-by-Answer Breakdown", breakdown_text, False))
-        else:
-            mid = len(breakdown_lines) // 2
-            fields.append((
-                "📝 Answer Breakdown (1/2)",
-                "\n\n".join(breakdown_lines[:mid])[:1024],
-                False,
-            ))
-            fields.append((
-                "📝 Answer Breakdown (2/2)",
-                "\n\n".join(breakdown_lines[mid:])[:1024],
-                False,
-            ))
+        fields.append(("📝 Answer-by-Answer Breakdown", "\n\n".join(breakdown_lines), False))
 
     # Coaching Tips
     coaching_tips = analysis.get("coaching_tips", [])
@@ -172,8 +207,7 @@ def create_report_embeds(
             example_text += f"**What you said:** {example['original_approach']}\n"
         if example.get("suggested_approach"):
             example_text += f"**Try this instead:** {example['suggested_approach']}"
-        if len(example_text) <= 1024:
-            fields.append(("🔄 Example: How to Improve Your Weakest Answer", example_text, False))
+        fields.append(("🔄 Example: How to Improve Your Weakest Answer", example_text, False))
 
     # Overall Feedback
     overall_feedback = analysis.get("overall_feedback", "")
@@ -182,7 +216,7 @@ def create_report_embeds(
         feedback_text = overall_feedback
         if next_steps:
             feedback_text += f"\n\n**Next Steps:** {next_steps}"
-        fields.append(("🎯 Overall Coaching Feedback", feedback_text[:1024], False))
+        fields.append(("🎯 Overall Coaching Feedback", feedback_text, False))
 
     # Transcript Preview
     if transcript_preview:
@@ -190,6 +224,9 @@ def create_report_embeds(
         if len(transcript_preview) > 400:
             preview += "..."
         fields.append(("📜 Session Preview", f"```{preview}```", False))
+
+    # Long sections become several fields, so nothing is cut off or rejected
+    fields = _fit_fields(fields)
 
     # ------------------------------------------------------------------
     # Distribute fields across embeds (max 5800 chars each for safety)
@@ -223,7 +260,7 @@ def create_report_embeds(
         test_embed.add_field(name=name, value=value, inline=inline)
     test_embed.set_footer(text=f"STARCoach • {f'Session #{interview_id} • ' if interview_id else ''}Readiness Threshold: {fit_threshold}")
 
-    if _embed_char_count(test_embed) <= MAX_EMBED_SIZE:
+    if _embed_char_count(test_embed) <= MAX_EMBED_SIZE and len(fields) <= FIELDS_PER_EMBED:
         return [test_embed]
 
     # Second pass: split across multiple embeds
@@ -239,7 +276,9 @@ def create_report_embeds(
         field_size = _field_char_count(name, value)
         
         # If adding this field would exceed the limit, start a new embed
-        if _embed_char_count(current_embed) + field_size > MAX_EMBED_SIZE and current_embed.fields:
+        too_big = _embed_char_count(current_embed) + field_size > MAX_EMBED_SIZE
+        too_many = len(current_embed.fields) >= FIELDS_PER_EMBED
+        if (too_big or too_many) and current_embed.fields:
             current_embed.set_footer(
                 text=f"STARCoach • {f'Session #{interview_id} • ' if interview_id else ''}Part {part} — continued below ⬇️",
             )

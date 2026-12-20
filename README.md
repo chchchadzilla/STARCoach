@@ -23,7 +23,7 @@ Think of it as a personal interview coach that's available 24/7 in your Discord 
 - 🎤 **Live Voice Interviews** — Join a voice channel, and STARCoach asks you behavioral questions out loud and listens to your answers in real time. No typing required.
 - 🧠 **AI-Powered Conversation** — Powered by Claude (via OpenRouter), the bot asks contextual follow-up questions, probes for details, and keeps the conversation natural.
 - 📝 **Real-Time Transcription** — Your speech is transcribed on-the-fly using Deepgram Nova-2, so you can review exactly what was said.
-- 🗣️ **Text-to-Speech Responses** — The bot speaks its questions and feedback aloud using natural-sounding TTS (Microsoft Edge TTS).
+- 🗣️ **Text-to-Speech Responses** — The bot speaks its questions and feedback aloud using a natural-sounding Deepgram Aura voice, streamed so it starts talking almost at once.
 - 📊 **Detailed Coaching Reports** — After each session, STARCoach analyzes your entire interview and posts a rich embed report covering:
   - Per-answer STAR breakdown (Situation / Task / Action / Result)
   - Strengths and areas for improvement
@@ -321,7 +321,7 @@ STARCoach/
 │   │   ├── analysis.py         # Post-session STAR analysis (LLM)
 │   │   ├── database.py         # SQLite database operations
 │   │   ├── transcription.py    # Deepgram speech-to-text
-│   │   └── tts.py              # Text-to-speech (edge-tts)
+│   │   └── tts.py              # Text-to-speech (Deepgram Aura, streamed)
 │   │
 │   └── utils/
 │       └── embeds.py           # Discord embed formatting for reports
@@ -391,7 +391,7 @@ del data\starcoach.db
 | Speech-to-Text | [Deepgram](https://deepgram.com/) Nova-2 |
 | AI (Conversation) | [Claude Haiku 4.5](https://openrouter.ai/) via OpenRouter |
 | AI (Analysis) | [Claude Sonnet 4.5](https://openrouter.ai/) via OpenRouter |
-| Text-to-Speech | [edge-tts](https://github.com/rany2/edge-tts) (Microsoft Edge TTS) |
+| Text-to-Speech | [Deepgram Aura](https://developers.deepgram.com/docs/text-to-speech) (streamed) |
 | Database | SQLite via [aiosqlite](https://github.com/omnilib/aiosqlite) |
 | Audio Processing | [FFmpeg](https://ffmpeg.org/) |
 

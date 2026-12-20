@@ -28,6 +28,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger("starcoach")
 
+# Also keep a log file, so a session can be diagnosed after the fact
+try:
+    from logging.handlers import RotatingFileHandler
+
+    Path("logs").mkdir(exist_ok=True)
+    _file_handler = RotatingFileHandler(
+        "logs/starcoach.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+    )
+    _file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s", "%Y-%m-%d %H:%M:%S"
+    ))
+    logging.getLogger().addHandler(_file_handler)
+except OSError as e:
+    logger.warning(f"Could not open logs/starcoach.log: {e}")
+
 
 class STARCoach(commands.Bot):
     """
@@ -54,7 +69,8 @@ class STARCoach(commands.Bot):
         self.db = Database()
 
         # Channel ID for posting coaching reports
-        self.report_channel_id = int(os.getenv("REPORT_CHANNEL_ID", 0))
+        # Optional: blank or missing means feedback goes to the user's DMs only
+        self.report_channel_id = int(os.getenv("REPORT_CHANNEL_ID") or 0)
 
         # Role name that triggers a practice session
         self.applicant_role_name = os.getenv("PRACTICE_ROLE_NAME", "Practice")

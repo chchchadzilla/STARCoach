@@ -9,6 +9,7 @@ This cog handles:
 - TTS responses + text display for accessibility
 """
 
+import array
 import asyncio
 import logging
 import io
@@ -25,8 +26,9 @@ from discord.ext import commands
 import aiohttp
 
 from src.services.transcription import TranscriptionService
+from src.services.live_transcription import LiveTranscriber
 from src.services.analysis import AnalysisService
-from src.services.tts import get_tts_service
+from src.services.tts import StreamedSpeech, get_tts_service
 from src.utils.embeds import create_report_embeds
 from src.utils.intake import IntakeView, build_profile_context, profile_summary
 
@@ -235,13 +237,94 @@ def get_system_prompt(profile: Optional[dict] = None, display_name: str = "the c
     return INTERVIEWER_SYSTEM_PROMPT_TEMPLATE.format(community_context=community_context)
 
 
+class SpeechSink(discord.sinks.WaveSink):
+    """A WaveSink that also measures how much of the audio is loud enough to be speech.
+
+    Discord delivers packets for background noise, and for audio it could not
+    decrypt (as pure silence). Counting bytes alone treats all of that as
+    someone talking; counting only frames above a loudness threshold does not.
+    """
+
+    def __init__(self, peak_threshold: int, only_user_id: Optional[int] = None, on_audio=None):
+        super().__init__()
+        self.peak_threshold = peak_threshold
+        self.only_user_id = only_user_id  # keep audio from this user only (None: everyone)
+        self.on_audio = on_audio          # called with each kept chunk of PCM (live transcription)
+        self.voiced_bytes: dict = {}   # speaker -> bytes of audio at or above the threshold
+        self.received_bytes = 0        # all audio received, loud or not
+        self.ignored_bytes = 0         # audio from anyone other than only_user_id
+        self.peak = 0                  # loudest sample seen (0-32767)
+
+    def write(self, data, user):
+        pcm = getattr(data, "pcm", data)
+        # `user` is a Member/User, a bare Object(id=...) or None for an unknown speaker
+        if self.only_user_id is not None and getattr(user, "id", user) != self.only_user_id:
+            self.ignored_bytes += len(pcm or b"")
+            return
+        super().write(data, user)
+        if not pcm:
+            return
+        if self.on_audio is not None:
+            self.on_audio(pcm)
+        samples = array.array("h")
+        samples.frombytes(bytes(pcm[: len(pcm) - len(pcm) % 2]))
+        if not samples:
+            return
+        peak = max(max(samples), -min(samples))
+        self.received_bytes += len(pcm)
+        if peak > self.peak:
+            self.peak = peak
+        if peak >= self.peak_threshold:
+            self.voiced_bytes[user] = self.voiced_bytes.get(user, 0) + len(pcm)
+
+
+_SENTENCE_END = re.compile(r"[.!?\u2026][\"')\]]*$")
+
+
+def looks_finished(text: str) -> bool:
+    """Whether transcribed speech ends on a complete sentence.
+
+    Deepgram punctuates as it transcribes, so "Sure. Well, the" or "And," is
+    someone pausing mid-sentence, while "It was fixed that day." is a finished one.
+    """
+    return bool(_SENTENCE_END.search((text or "").strip()))
+
+
+def hear_only(connection, user_id: int) -> bool:
+    """Make a recording voice connection discard every packet not sent by user_id.
+
+    A packet's sender (its SSRC) is readable before decryption, so anyone else's
+    audio is dropped ahead of both decrypt steps (transport, then DAVE/davey) and
+    never reaches the Opus decoder or the sink. Call after start_recording, which
+    creates a new reader each time.
+
+    Returns False if the installed py-cord lacks the internals this hooks into.
+    SpeechSink(only_user_id=...) still filters by speaker then, only later.
+    """
+    reader = getattr(connection, "_reader", None)
+    decryptor = getattr(reader, "decryptor", None)
+    decrypt_rtp = getattr(decryptor, "decrypt_rtp", None)
+    if decrypt_rtp is None or not hasattr(connection, "_ssrc_to_id"):
+        return False
+
+    def decrypt_only_from_user(packet):
+        if connection._ssrc_to_id.get(packet.ssrc) != user_id:
+            return b""  # no payload: the reader drops the packet right here
+        return decrypt_rtp(packet)
+
+    decryptor.decrypt_rtp = decrypt_only_from_user
+    return True
+
+
 class InterviewSession:
     """Represents an active STAR practice session."""
 
-    def __init__(self, channel: discord.VoiceChannel, applicant: discord.Member, text_channel: discord.TextChannel):
+    def __init__(self, channel: discord.VoiceChannel, applicant: discord.Member, text_channel):
         self.channel = channel
         self.applicant = applicant
         self.guild = channel.guild
+        # Where the coach's words are posted as text: the user's DMs (the Member
+        # itself), or None once we learn they cannot be DMed.
         self.text_channel = text_channel
         self.started_at = datetime.utcnow()
         
@@ -259,6 +342,7 @@ class InterviewSession:
         self.is_active = True
         self.is_speaking = False
         self.interrupted = False  # user barged in; the live recording holds their speech
+        self.heard_speech = False  # the last listen picked up speech (even if untranscribed)
         self.profile: Optional[dict] = None  # role, job posting, background for this session
         self.interview_complete = False
         
@@ -271,6 +355,12 @@ class InterviewSession:
         # Report tracking
         self.report_sent = False
 
+        # The running conversation, so it can be stopped if the bot is removed
+        self.task: Optional[asyncio.Task] = None
+
+        # Live transcription of the user's speech (None: transcribe after each answer)
+        self.live: Optional[LiveTranscriber] = None
+
 
 class VoiceCog(commands.Cog):
     """STAR Interview Practice Coach cog."""
@@ -282,7 +372,12 @@ class VoiceCog(commands.Cog):
         self.tts = get_tts_service()
         
         # Silence detection settings — tuned for conversational feel
-        self.silence_threshold = 0.8      # seconds of silence before processing (was 1.5)
+        # A pause this long ends the user's turn if their sentence is finished.
+        # Much above 0.7 and the coach feels slow to answer.
+        self.silence_threshold = float(os.getenv("SILENCE_SECONDS", "0.6"))
+        # A pause in the middle of a sentence gets this much longer before the
+        # coach answers anyway, so thinking aloud is not cut off.
+        self.thinking_pause = float(os.getenv("THINKING_PAUSE_SECONDS", "2.0"))
         self.check_interval = 0.05        # poll interval for audio size changes (was 0.2)
         self.min_speech_duration = 0.3    # ignore ultra-short noise bursts
 
@@ -291,6 +386,13 @@ class VoiceCog(commands.Cog):
         # keeps interrupting the coach).
         self.barge_in_seconds = float(os.getenv("BARGE_IN_SECONDS", "0.4"))
         self.barge_in_gap = 0.3           # pause that resets the barge-in count
+
+        # Audio counts as speech only if a frame's loudest sample reaches this
+        # level (0-32767). Raise it if background noise or speaker echo is
+        # mistaken for speech; lower it if a quiet voice is being missed.
+        self.speech_peak_threshold = int(os.getenv("SPEECH_PEAK_THRESHOLD", "1000"))
+        self.nudge_interval = 25.0        # minimum seconds between "take your time" nudges
+        self._warned_late_filter = False  # logged once if hear_only() cannot hook in
 
         # How long to wait for a first-time user to fill in the setup form
         self.intake_timeout = float(os.getenv("INTAKE_TIMEOUT_SECONDS", "300"))
@@ -315,6 +417,7 @@ class VoiceCog(commands.Cog):
         """Cleanup shared HTTP session when cog unloads."""
         if self._http_session and not self._http_session.closed:
             await self._http_session.close()
+        await self.tts.close()
 
     async def handle_voice_update(
         self,
@@ -324,7 +427,13 @@ class VoiceCog(commands.Cog):
     ):
         """Handle voice state changes - called from bot.py."""
         logger.info(f"Voice update: {member.display_name} | {before.channel} -> {after.channel}")
-        
+
+        # The bot itself was disconnected or moved out of a session's room
+        if self.bot.user and member.id == self.bot.user.id:
+            if before.channel and (not after.channel or after.channel.id != before.channel.id):
+                await self._handle_bot_removed(before.channel)
+            return
+
         if member.bot:
             return
 
@@ -339,16 +448,19 @@ class VoiceCog(commands.Cog):
 
         logger.info(f"Practice user detected: {member.display_name}")
 
-        # User joined a voice channel
-        if after.channel and (not before.channel or before.channel != after.channel):
+        changed_room = before.channel != after.channel
+
+        # User left a room. Handled first, so switching rooms ends the old room's
+        # session (and frees the bot's voice connection) before a new one starts.
+        if before.channel and changed_room:
+            await self._handle_applicant_leave(member, before.channel)
+
+        # User joined a room
+        if after.channel and changed_room:
             if after.channel.id in self.bot.active_sessions:
                 logger.info(f"Session already in progress in {after.channel.name}")
                 return
             await self._start_interview(member, after.channel)
-
-        # User left
-        elif before.channel and (not after.channel or before.channel != after.channel):
-            await self._handle_applicant_leave(member, before.channel)
 
     async def _start_interview(self, applicant: discord.Member, channel: discord.VoiceChannel):
         """Start a STAR practice session."""
@@ -358,18 +470,16 @@ class VoiceCog(commands.Cog):
 
         logger.info(f"Starting STAR practice with {applicant.display_name}")
 
-        text_channel = self.bot.get_report_channel()
-        if not text_channel:
-            text_channel = channel.guild.text_channels[0] if channel.guild.text_channels else None
-
-        session = InterviewSession(channel, applicant, text_channel)
+        # What the coach says, and the feedback afterwards, are personal: they go
+        # to the user's DMs, never to a shared channel.
+        session = InterviewSession(channel, applicant, applicant)
 
         try:
             session.connection = await channel.connect()
             logger.info(f"Connected to {channel.name}")
             
             self.bot.active_sessions[channel.id] = session
-            asyncio.create_task(self._run_conversation(session))
+            session.task = asyncio.create_task(self._run_conversation(session))
 
         except Exception as e:
             logger.error(f"Failed to start session: {e}", exc_info=True)
@@ -381,6 +491,12 @@ class VoiceCog(commands.Cog):
         """Run the STAR practice conversation loop."""
         try:
             await asyncio.sleep(2)
+
+            # Stream the user's speech to the transcriber as they talk, so their
+            # words are already known the moment they pause.
+            session.live = LiveTranscriber()
+            if not await session.live.start():
+                logger.warning("Live transcription unavailable: transcribing after each answer instead (slower replies)")
 
             # What are they interviewing for? Use their saved setup, or ask now.
             profile = None
@@ -443,7 +559,9 @@ class VoiceCog(commands.Cog):
             
             # Main conversation loop
             question_number = 1
-            
+            unheard_turns = 0
+            last_nudge = 0.0
+
             while session.is_active and not session.interview_complete:
                 user_response = await self._record_until_silence(session)
                 
@@ -453,10 +571,13 @@ class VoiceCog(commands.Cog):
                 if user_response:
                     logger.info(f"User said: {user_response[:100]}...")
                     
-                    session.conversation_history.append({
-                        "role": "user",
-                        "content": user_response
-                    })
+                    history = session.conversation_history
+                    if history and history[-1]["role"] == "user":
+                        # The coach's reply to the first part was dropped because
+                        # they kept talking: this is the rest of the same answer.
+                        history[-1]["content"] += "\n" + user_response
+                    else:
+                        history.append({"role": "user", "content": user_response})
                     session.transcript_lines.append(f"[{session.applicant.display_name}]: {user_response}")
                     
                     # Get coaching response — streamed sentence-by-sentence to voice
@@ -474,9 +595,28 @@ class VoiceCog(commands.Cog):
                         
                         question_number += 1
                 
+                    unheard_turns = 0
+
+                elif session.heard_speech:
+                    # They spoke but it could not be transcribed. Listen again
+                    # quietly; say so once if it keeps happening.
+                    unheard_turns += 1
+                    logger.warning(f"Heard speech but got no transcript ({unheard_turns} in a row)")
+                    if unheard_turns == 3:
+                        await self._speak_and_display(
+                            session,
+                            "Sorry, I'm having trouble making out what you're saying. Could you try once more?",
+                            add_to_transcript=False,
+                            keep_listening=True,
+                        )
+
+                elif len(session.conversation_history) < 4 and time.time() - last_nudge >= self.nudge_interval:
+                    # A long silence at the start: one gentle nudge, never back to back
+                    last_nudge = time.time()
+                    await self._speak_and_display(session, "Take your time! Think of a specific example from your experience.", add_to_transcript=False, keep_listening=True)
+
                 else:
-                    if len(session.conversation_history) < 4:
-                        await self._speak_and_display(session, "Take your time! Think of a specific example from your experience.", add_to_transcript=False, keep_listening=True)
+                    await asyncio.sleep(0.2)
             
             # Practice complete
             if session.is_active:
@@ -530,7 +670,7 @@ class VoiceCog(commands.Cog):
             logger.warning("Could not post the setup prompt anywhere, using general practice")
             return None
 
-        where = "this channel's chat" if posted.channel.id == session.channel.id else f"the {posted.channel.name} channel"
+        where = "this channel's chat" if posted.channel.id == session.channel.id else "your direct messages"
         await self._speak_and_display(
             session,
             f"Hey {name}! Before we start, I need to know what you're interviewing for. "
@@ -571,6 +711,14 @@ class VoiceCog(commands.Cog):
         if view.done.is_set():
             profile = view.profile  # None if they pressed Skip
 
+        logger.info(
+            "Intake ended: %s",
+            "form saved" if view.done.is_set() and profile else
+            "skipped" if view.done.is_set() else
+            "role spoken" if profile else
+            f"timed out (form opened: {view.form_opened})",
+        )
+
         try:
             await posted.edit(view=None)
         except Exception:
@@ -591,126 +739,231 @@ class VoiceCog(commands.Cog):
             await self._speak_and_display(session, "No problem, we'll do a general practice.", add_to_transcript=False)
         return profile
 
-    async def _record_until_silence(self, session: InterviewSession, short_timeout: bool = False) -> Optional[str]:
-        """Record audio until silence is detected, then transcribe."""
+    async def _record_until_silence(self, session: InterviewSession) -> Optional[str]:
+        """Listen until the user has finished speaking and return what they said.
+
+        A short pause ends their turn when the sentence is complete. A pause in
+        the middle of a sentence is waited out for a while longer, so thinking
+        aloud is not cut off. With live transcription the recording is left
+        running on return, so nothing said while the coach prepares its reply is lost.
+        """
+        session.heard_speech = False
         if not session.connection or session.is_speaking:
             return None
-        
-        silence_threshold = self.silence_threshold if not short_timeout else 0.6
-        no_response_timeout = 8.0 if short_timeout else 30.0
-        
+
+        live = session.live
+        if live is not None and not live.connected:
+            await live.start()  # reconnect after a drop
+        streaming = live is not None and live.connected
+
+        no_response_timeout = 30.0
+
         try:
-            # After a barge-in the recording is already running and holds the
-            # start of what the user said, so keep it instead of starting over.
-            carried = session.is_recording and session.interrupted
+            # After a barge-in the recording is already running and holds what
+            # the user has said so far, so keep it instead of starting over.
+            carried = session.interrupted and self._recording_alive(session)
             session.interrupted = False
 
             if not carried:
                 self._stop_listening(session)
-                session.sink = discord.sinks.WaveSink()
-                session.connection.start_recording(session.sink)
-                session.is_recording = True
+                self._begin_recording(session)
 
-            session.last_audio_size = self._get_audio_size(session) if carried else 0
-            session.silence_start = None
+            last_size = self._get_audio_size(session) if carried else 0
+            heard = carried
+            speech_started = (time.time() - self.barge_in_seconds) if carried else None
+            quiet_since = None
+            mid_sentence = False  # paused on an unfinished sentence: giving them time
+            waited_mid_sentence = False
 
-            logger.debug("Started recording, waiting for speech...")
-
-            has_received_audio = carried
-            speech_start_time = (time.time() - self.barge_in_seconds) if carried else None
-            
-            while session.is_active and session.is_recording:
+            while session.is_active and self._recording_alive(session):
                 await asyncio.sleep(self.check_interval)
-                
-                current_size = self._get_audio_size(session)
-                
-                if current_size > session.last_audio_size:
-                    if not has_received_audio:
-                        speech_start_time = time.time()
-                    has_received_audio = True
-                    session.silence_start = None
-                    session.last_audio_size = current_size
+                now = time.time()
+                size = self._get_audio_size(session)
+
+                if size > last_size:
+                    if not heard:
+                        speech_started = now
+                    heard = True
+                    mid_sentence = False
+                    quiet_since = None
+                    last_size = size
+                    continue
+
+                if quiet_since is None:
+                    quiet_since = now
+                quiet = now - quiet_since
+
+                if not heard:
+                    if quiet >= no_response_timeout:
+                        logger.info(f"No response for {no_response_timeout} seconds")
+                        break
+                    continue
+
+                if mid_sentence:
+                    if quiet >= self.silence_threshold + self.thinking_pause:
+                        logger.info(f"Sentence still unfinished after {quiet:.1f}s of silence, replying anyway")
+                        break
+                    continue
+
+                if quiet < self.silence_threshold:
+                    continue
+
+                if now - speech_started < self.min_speech_duration:
+                    # Too short - likely noise, reset and keep listening
+                    logger.debug("Ignoring a noise burst")
+                    heard = False
+                    speech_started = None
+                    quiet_since = None
+                    continue
+
+                if not streaming:
+                    logger.info(f"{self.silence_threshold}s silence detected, processing...")
+                    break
+
+                text = await live.finalize()
+                if self._get_audio_size(session) > last_size:
+                    continue  # they started again while the last words were being confirmed
+                if not text or looks_finished(text):
+                    break
+                mid_sentence = waited_mid_sentence = True
+                logger.info(f"Paused mid-sentence (...{text[-50:]!r}), waiting for the rest")
+
+            session.heard_speech = heard
+            session.last_audio_size = last_size
+            received = getattr(session.sink, "received_bytes", 0)
+            ignored = getattr(session.sink, "ignored_bytes", 0)
+            peak = getattr(session.sink, "peak", "?")
+
+            transcript = None
+            if streaming:
+                if heard:
+                    transcript = live.take().strip() or None
                 else:
-                    if has_received_audio:
-                        if session.silence_start is None:
-                            session.silence_start = time.time()
-                        elif time.time() - session.silence_start >= silence_threshold:
-                            # Check minimum speech duration to filter noise bursts
-                            speech_duration = (time.time() - speech_start_time) if speech_start_time else 0
-                            if speech_duration < self.min_speech_duration:
-                                # Too short - likely noise, reset and keep listening
-                                logger.debug(f"Ignoring {speech_duration:.1f}s noise burst")
-                                has_received_audio = False
-                                speech_start_time = None
-                                session.silence_start = None
-                                continue
-                            if not short_timeout:
-                                logger.info(f"{silence_threshold}s silence detected, processing...")
-                            break
-                    else:
-                        if session.silence_start is None:
-                            session.silence_start = time.time()
-                        elif time.time() - session.silence_start >= no_response_timeout:
-                            if not short_timeout:
-                                logger.info(f"No response for {no_response_timeout} seconds")
-                            break
-            
-            if session.is_recording and session.connection:
-                session.connection.stop_recording()
-                session.is_recording = False
-            
-            await asyncio.sleep(0.1)
-            
-            if has_received_audio and session.sink:
-                audio_bytes = self._extract_user_audio(session)
-                if audio_bytes:
-                    http = await self._get_http_session()
-                    result = await self.transcription.transcribe_audio(audio_bytes, http_session=http)
-                    if result and result.get("transcript"):
-                        return result["transcript"].strip()
-            
-            return None
-            
-        except Exception as e:
-            logger.error(f"Recording error: {e}")
-            if session.is_recording and session.connection:
-                try:
+                    self._stop_listening(session)
+            else:
+                if self._recording_alive(session):
                     session.connection.stop_recording()
-                except:
-                    pass
                 session.is_recording = False
+                await asyncio.sleep(0.1)
+
+                if heard and session.sink:
+                    audio_bytes = self._extract_user_audio(session)
+                    if audio_bytes:
+                        http = await self._get_http_session()
+                        result = await self.transcription.transcribe_audio(audio_bytes, http_session=http)
+                        if result and result.get("transcript"):
+                            transcript = result["transcript"].strip()
+
+            logger.info(
+                "Listen ended (%s, %s%s): speech %.1fs of %.1fs received, %.1fs from others ignored after decrypt, "
+                "peak level %s/32767, transcript=%r",
+                "live" if streaming else "recorded",
+                "continued from barge-in" if carried else "fresh",
+                ", waited out a mid-sentence pause" if waited_mid_sentence else "",
+                last_size / PCM_BYTES_PER_SECOND,
+                received / PCM_BYTES_PER_SECOND,
+                ignored / PCM_BYTES_PER_SECOND,
+                peak,
+                transcript,
+            )
+            return transcript or None
+
+        except Exception as e:
+            logger.error(f"Recording error: {e}", exc_info=True)
+            await asyncio.sleep(1)  # never let a failing recorder spin the conversation loop
+            self._stop_listening(session)
             return None
+
+    @staticmethod
+    def _recording_alive(session: InterviewSession) -> bool:
+        """Whether py-cord is really recording right now.
+
+        A recording can end without the session being told: py-cord stops it when
+        its reader thread ends, and VoiceClient.stop() stops it along with playback.
+        """
+        connection = session.connection
+        session.is_recording = bool(connection and connection.is_recording())
+        return session.is_recording
 
     def _start_listening(self, session: InterviewSession) -> bool:
         """Start recording if not already recording. Returns whether recording is on."""
-        if session.is_recording:
+        if self._recording_alive(session):
             return True
         if not session.connection or not session.connection.is_connected():
             return False
         try:
-            session.sink = discord.sinks.WaveSink()
-            session.connection.start_recording(session.sink)
-            session.is_recording = True
+            self._begin_recording(session)
             return True
         except Exception as e:
             logger.error(f"Could not start listening for barge-in: {e}")
             return False
 
+    def _begin_recording(self, session: InterviewSession):
+        """Start a fresh recording that hears only the person this session is for.
+
+        Others in the room (observers, even with the practice role) are dropped
+        before their audio is decrypted; the sink drops by speaker as well.
+        """
+        applicant_id = session.applicant.id
+        live = session.live
+        session.sink = SpeechSink(
+            self.speech_peak_threshold,
+            only_user_id=applicant_id,
+            on_audio=live.feed if live is not None else None,
+        )
+        session.connection.start_recording(session.sink)
+        session.is_recording = True
+        if not hear_only(session.connection, applicant_id) and not self._warned_late_filter:
+            self._warned_late_filter = True
+            logger.warning(
+                "Could not drop other speakers before decryption with this py-cord build; "
+                "they are still ignored, after decryption"
+            )
+
     def _stop_listening(self, session: InterviewSession):
-        """Stop any running recording and discard the barge-in state."""
-        if session.is_recording and session.connection:
+        """Stop any running recording and discard what it heard."""
+        if self._recording_alive(session):
             try:
                 session.connection.stop_recording()
             except Exception:
                 pass
         session.is_recording = False
         session.interrupted = False
+        if session.live is not None:
+            session.live.reset()
+
+    def _stop_playback(self, session: InterviewSession):
+        """Silence the coach but keep the recording running.
+
+        VoiceClient.stop() in this py-cord build shuts the recorder down too, which
+        threw away what the user was saying at the very moment they interrupted.
+        """
+        connection = session.connection
+        player = getattr(connection, "_player", None)
+        if player is not None:
+            player.stop()
+        else:
+            connection.stop()
 
     def _get_audio_size(self, session: InterviewSession) -> int:
-        """Get total audio data size from sink."""
-        if not session.sink or not session.sink.audio_data:
+        """Bytes of user speech in the sink so far.
+
+        With a SpeechSink this counts only audio loud enough to be speech, so
+        silent or near-silent packets do not look like someone talking.
+        """
+        if not session.sink:
             return 0
-        
+
+        voiced = getattr(session.sink, "voiced_bytes", None)
+        if voiced is not None:
+            return sum(
+                size for source, size in list(voiced.items())
+                if not self._is_bot_source(session, source)
+            )
+
+        if not session.sink.audio_data:
+            return 0
+
         total = 0
         for source, audio in list(session.sink.audio_data.items()):
             if self._is_bot_source(session, source):
@@ -755,12 +1008,15 @@ class VoiceCog(commands.Cog):
             full_text += sentence
         return full_text.strip() if full_text.strip() else None
 
-    async def _stream_llm_sentences(self, session: InterviewSession, is_initial: bool = False):
+    async def _stream_llm_sentences(self, session: InterviewSession, is_initial: bool = False, record: bool = True):
         """
         Stream LLM response sentence-by-sentence via OpenRouter SSE.
         
         Yields complete sentences as soon as they're ready, so the caller
         can start TTS on the first sentence while later ones are still generating.
+
+        With record=False the reply is not added to the conversation history:
+        the caller does that, with only what the coach actually got to say.
         """
         if not self.openrouter_key:
             logger.error("OpenRouter API key not configured")
@@ -851,7 +1107,7 @@ class VoiceCog(commands.Cog):
                         yield buffer
                     
                     # Update conversation history with full response
-                    if full_response.strip():
+                    if record and full_response.strip():
                         session.conversation_history.append({
                             "role": "assistant",
                             "content": full_response.strip()
@@ -911,16 +1167,13 @@ class VoiceCog(commands.Cog):
             session.transcript_lines.append(f"[STARCoach]: {display_text}")
         
         if session.text_channel:
-            try:
-                embed = discord.Embed(
-                    description=f"🎯 **STARCoach:** {display_text}",
-                    color=0x5865F2
-                )
-                session_tag = f"Session #{session.interview_id} • " if session.interview_id else ""
-                embed.set_footer(text=f"{session_tag}STAR Practice with {session.applicant.display_name}")
-                await session.text_channel.send(embed=embed)
-            except Exception as e:
-                logger.error(f"Failed to send text: {e}")
+            embed = discord.Embed(
+                description=f"🎯 **STARCoach:** {display_text}",
+                color=0x5865F2
+            )
+            session_tag = f"Session #{session.interview_id} • " if session.interview_id else ""
+            embed.set_footer(text=f"{session_tag}STAR Practice with {session.applicant.display_name}")
+            await self._send_private(session, embed=embed)
         
         speech_text = self._clean_for_speech(text)
         
@@ -935,67 +1188,86 @@ class VoiceCog(commands.Cog):
 
     async def _stream_and_speak(self, session: InterviewSession, is_initial: bool = False) -> Optional[str]:
         """
-        Stream LLM response and speak sentences as they arrive.
-        
-        This pipelines LLM streaming → TTS → voice playback so the bot
-        starts speaking the first sentence while later sentences are still
-        being generated. Feels much more conversational.
-        
+        Stream the LLM's reply and speak it as it arrives.
+
+        One task turns sentences into audio as the LLM writes them; playback
+        starts on the first chunk of audio and runs alongside, so the voice is
+        generated ahead of what is being heard and there is no gap between
+        sentences.
+
         Returns the full response text, or None.
         """
-        full_text = ""
-        interrupted = False
-        stream = self._stream_llm_sentences(session, is_initial=is_initial)
+        started = time.monotonic()
+        source = StreamedSpeech()
+        said = []  # (sentence, where its audio ends), in the order written
+        stream = self._stream_llm_sentences(session, is_initial=is_initial, record=False)
 
+        async def produce():
+            try:
+                async for sentence in stream:
+                    speech = self._clean_for_speech(sentence)
+                    if speech.strip():
+                        await self._fill_speech(source, speech)
+                    said.append((sentence, source.mark()))
+            finally:
+                source.finish()
+
+        # Connect to the voice service while the first sentence is being written
+        asyncio.ensure_future(self.tts.warm_up())
+
+        interrupted = False
         session.is_speaking = True
+        producer = asyncio.create_task(produce())
         try:
-            # Speak each sentence as soon as it arrives, for low latency
-            async for sentence in stream:
-                full_text += sentence
-                speech = self._clean_for_speech(sentence)
-                if speech.strip() and await self._speak(session, speech):
-                    interrupted = True
-                    break
+            interrupted = await self._play_speech(session, source, drop_if_talking=True, started=started)
+        except Exception as e:
+            logger.error(f"Speech error: {e}")
         finally:
             session.is_speaking = False
+            await self._finish_task(producer)
             await stream.aclose()
             if not interrupted:
                 self._stop_listening(session)
 
         if interrupted:
-            logger.info("User barged in, coach stopped speaking")
-            # The stream was cut short, so it never recorded its own reply, and
-            # an end-of-interview marker no longer applies: the user has more to say.
+            # Keep only the sentences that were heard in full. An end-of-interview
+            # marker no longer applies: the user has more to say.
+            full_text = "".join(sentence for sentence, end in said if end and source.reached(end))
             full_text = full_text.replace("[INTERVIEW_COMPLETE]", "")
-            if full_text.strip():
-                session.conversation_history.append({
-                    "role": "assistant",
-                    "content": full_text.strip()
-                })
+            if not full_text.strip():
+                # Cut off before finishing a sentence: they were not done talking.
+                # Show nothing; what they say next is added to the same answer.
+                logger.info("User kept talking, coach's reply dropped before it was said")
+                return None
+            logger.info("User barged in, coach stopped speaking")
+        else:
+            full_text = "".join(sentence for sentence, _ in said)
 
         if not full_text.strip():
             return None
-        
+
+        session.conversation_history.append({
+            "role": "assistant",
+            "content": full_text.strip()
+        })
+
         # Display the complete message in text channel
         display_text = self._clean_for_display(full_text)
         session.transcript_lines.append(f"[STARCoach]: {display_text}")
-        
+
         if session.text_channel:
-            try:
-                embed = discord.Embed(
-                    description=f"🎯 **STARCoach:** {display_text}",
-                    color=0x5865F2
-                )
-                session_tag = f"Session #{session.interview_id} • " if session.interview_id else ""
-                embed.set_footer(text=f"{session_tag}STAR Practice with {session.applicant.display_name}")
-                await session.text_channel.send(embed=embed)
-            except Exception as e:
-                logger.error(f"Failed to send text: {e}")
-        
+            embed = discord.Embed(
+                description=f"🎯 **STARCoach:** {display_text}",
+                color=0x5865F2
+            )
+            session_tag = f"Session #{session.interview_id} • " if session.interview_id else ""
+            embed.set_footer(text=f"{session_tag}STAR Practice with {session.applicant.display_name}")
+            await self._send_private(session, embed=embed)
+
         return full_text.strip()
 
     async def _speak(self, session: InterviewSession, text: str) -> bool:
-        """Speak text in the voice channel using TTS — streams directly via pipe.
+        """Speak text in the voice channel, playing the audio as it is generated.
 
         Returns True if the user barged in and playback was cut off. The recording
         is left running in that case, so their speech is not lost.
@@ -1003,51 +1275,99 @@ class VoiceCog(commands.Cog):
         if not session.connection or not session.connection.is_connected():
             return False
 
+        source = StreamedSpeech()
+
+        async def produce():
+            try:
+                await self._fill_speech(source, text)
+            finally:
+                source.finish()
+
+        producer = asyncio.create_task(produce())
         try:
-            audio_data = await self.tts.synthesize(text)
-            if not audio_data:
-                return False
-            
-            # Stream MP3 bytes through FFmpeg via stdin pipe (no temp file)
-            source = discord.FFmpegPCMAudio(
-                io.BytesIO(audio_data),
-                pipe=True,
-            )
-            
-            if session.connection.is_playing():
-                session.connection.stop()
-            
-            session.connection.play(source)
-
-            # Listen while speaking so the user can barge in
-            listening = self.barge_in_seconds > 0 and self._start_listening(session)
-            baseline = last_size = self._get_audio_size(session) if listening else 0
-            last_growth = None
-            needed = self.barge_in_seconds * PCM_BYTES_PER_SECOND
-
-            while session.connection.is_playing():
-                await asyncio.sleep(0.05)
-                if not listening:
-                    continue
-
-                size = self._get_audio_size(session)
-                now = time.time()
-                if size > last_size:
-                    last_size = size
-                    last_growth = now
-                    if size - baseline >= needed:
-                        session.connection.stop()
-                        session.interrupted = True
-                        return True
-                elif last_growth is None or now - last_growth > self.barge_in_gap:
-                    # A pause: earlier audio was a cough or noise, start counting again
-                    baseline = size
-
-            return False
-
+            return await self._play_speech(session, source)
         except Exception as e:
             logger.error(f"Speech error: {e}")
             return False
+        finally:
+            await self._finish_task(producer)
+
+    async def _fill_speech(self, source: StreamedSpeech, text: str) -> None:
+        """Generate the speech for text, handing each chunk to the player as it arrives."""
+        async for chunk in self.tts.stream(text):
+            source.feed(chunk)
+
+    @staticmethod
+    async def _finish_task(task: asyncio.Task) -> None:
+        """Stop a speech-generating task if it is still running, and log if it failed."""
+        if not task.done():
+            task.cancel()
+        result = (await asyncio.gather(task, return_exceptions=True))[0]
+        if isinstance(result, Exception):
+            logger.error(f"Speech generation failed: {type(result).__name__}: {result}")
+
+    async def _play_speech(
+        self,
+        session: InterviewSession,
+        source: StreamedSpeech,
+        drop_if_talking: bool = False,
+        started: Optional[float] = None,
+    ) -> bool:
+        """Play speech that is still being generated.
+
+        Returns True if the user barged in (or, with drop_if_talking, carried on
+        talking while the reply was being prepared, in which case nothing is played).
+        """
+        await source.ready.wait()
+        if not source.has_audio:
+            return False  # nothing could be generated; the text is still shown
+
+        connection = session.connection
+        if not connection or not connection.is_connected():
+            return False
+
+        needed = self.barge_in_seconds * PCM_BYTES_PER_SECOND
+        if (drop_if_talking and self.barge_in_seconds > 0 and self._recording_alive(session)
+                and self._get_audio_size(session) - session.last_audio_size >= needed):
+            session.interrupted = True
+            return True
+
+        if connection.is_playing():
+            self._stop_playback(session)
+        connection.play(source)
+        if started is not None:
+            logger.info("Coach started speaking %.2fs after the reply was requested", time.monotonic() - started)
+
+        # Listen while speaking so the user can barge in
+        listening = self.barge_in_seconds > 0 and self._start_listening(session)
+        baseline = last_size = self._get_audio_size(session) if listening else 0
+        last_growth = None
+
+        while connection.is_playing():
+            await asyncio.sleep(0.05)
+            if not listening:
+                continue
+
+            size = self._get_audio_size(session)
+            now = time.time()
+            if size > last_size:
+                last_size = size
+                last_growth = now
+                if size - baseline >= needed:
+                    logger.info(
+                        "Barge-in: heard %.2fs of user audio while speaking, stopping playback",
+                        (size - baseline) / PCM_BYTES_PER_SECOND,
+                    )
+                    self._stop_playback(session)
+                    session.interrupted = True
+                    return True
+            elif last_growth is None or now - last_growth > self.barge_in_gap:
+                # A pause: earlier audio was a cough or noise, start counting again
+                baseline = size
+
+        if source.starved:
+            logger.debug("Speech waited %.2fs in total for audio to arrive", source.starved * 0.02)
+        return False
 
     async def _complete_interview(self, session: InterviewSession):
         """Process completed practice session - analyze and post coaching report."""
@@ -1100,6 +1420,14 @@ class VoiceCog(commands.Cog):
         
         if not analysis:
             logger.error("Analysis failed - no result returned")
+            session_ref = f" (session #{interview_id})" if interview_id else ""
+            await self._send_feedback_dm(
+                session,
+                content=(
+                    f"⚠️ Your practice session{session_ref} finished, but I couldn't put your "
+                    "feedback together this time. Your answers were saved."
+                ),
+            )
             report_channel = self.bot.get_report_channel()
             if report_channel:
                 await report_channel.send(f"⚠️ Practice session with **{session.applicant.display_name}** completed but coaching analysis failed. Check logs.")
@@ -1115,26 +1443,85 @@ class VoiceCog(commands.Cog):
             except Exception as e:
                 logger.error(f"Failed to save analysis: {e}")
         
-        # Post coaching report
+        # Deliver the coaching report: to the user's DMs, since it is personal.
+        try:
+            embeds = create_report_embeds(
+                applicant=session.applicant,
+                analysis=analysis,
+                transcript_preview=transcript[:500],
+                fit_threshold=self.bot.fit_threshold,
+                interview_id=interview_id,
+            )
+        except Exception as e:
+            logger.error(f"Failed to build report: {e}", exc_info=True)
+            return
+
+        if await self._send_feedback_dm(session, embeds=embeds):
+            logger.info(f"✅ Coaching report sent to {session.applicant.display_name} by DM ({len(embeds)} embed(s))")
+
+        # Optional copy for coaches, only if a report channel was deliberately set.
         report_channel = self.bot.get_report_channel()
-        logger.info(f"Report channel: {report_channel} (ID: {self.bot.report_channel_id})")
-        
         if report_channel:
             try:
-                embeds = create_report_embeds(
-                    applicant=session.applicant,
-                    analysis=analysis,
-                    transcript_preview=transcript[:500],
-                    fit_threshold=self.bot.fit_threshold,
-                    interview_id=interview_id,
-                )
                 for embed in embeds:
                     await report_channel.send(embed=embed)
-                logger.info(f"✅ Coaching report posted to #{report_channel.name} ({len(embeds)} embed(s))")
+                logger.info(f"✅ Coaching report copied to #{report_channel.name}")
             except Exception as e:
                 logger.error(f"Failed to post report: {e}", exc_info=True)
         else:
-            logger.error(f"Report channel not found! ID: {self.bot.report_channel_id}")
+            logger.info("No report channel set, feedback went to the user's DMs only")
+
+    async def _send_private(self, session: InterviewSession, **kwargs) -> bool:
+        """Send something to the practicing user's DMs. False if it did not arrive.
+
+        If the user does not accept DMs, stop trying for the rest of the session.
+        """
+        if session.text_channel is None:
+            return False
+        try:
+            await session.text_channel.send(**kwargs)
+            return True
+        except discord.Forbidden:
+            logger.warning(
+                f"Cannot DM {session.applicant.display_name} (their DMs are closed), "
+                "the coach's words will not be posted as text"
+            )
+            session.text_channel = None
+            return False
+        except Exception as e:
+            logger.error(f"Failed to send DM: {e}")
+            return False
+
+    async def _send_feedback_dm(self, session: InterviewSession, content: str = None, embeds=None) -> bool:
+        """DM the user their feedback (or a note about it). False if it did not arrive.
+
+        If they cannot be DMed, say so in the practice room's chat, without any
+        of the feedback itself, so they know why nothing arrived.
+        """
+        notice = (
+            "Something went wrong sending your feedback by direct message. "
+            "It was saved, so an admin can resend it."
+        )
+        try:
+            if content:
+                await session.applicant.send(content)
+            for embed in embeds or []:
+                await session.applicant.send(embed=embed)
+            return True
+        except discord.Forbidden:
+            logger.warning(f"Cannot DM feedback to {session.applicant.display_name} (their DMs are closed)")
+            notice = (
+                "I couldn't send your feedback by direct message. Allow direct messages "
+                "from this server in its Privacy Settings and it will reach you next time."
+            )
+        except Exception as e:
+            logger.error(f"Failed to DM feedback: {e}", exc_info=True)
+
+        try:
+            await session.channel.send(f"{session.applicant.mention} {notice}")
+        except Exception as e:
+            logger.error(f"Could not post the DM notice in {session.channel}: {e}")
+        return False
 
     async def _handle_applicant_leave(self, applicant: discord.Member, channel: discord.VoiceChannel):
         """Handle user leaving mid-practice."""
@@ -1150,8 +1537,34 @@ class VoiceCog(commands.Cog):
         
         await self._cleanup_session(session)
 
+    async def _handle_bot_removed(self, channel: discord.VoiceChannel):
+        """End the session when someone disconnects the bot from its room.
+
+        Without this the conversation keeps running with nobody to talk to and
+        goes on posting the coach's lines as text.
+        """
+        session = self.bot.active_sessions.get(channel.id)
+        # Not active: the session is ending on its own and this is its own disconnect.
+        # Report under way: let it finish, the conversation cleans up after it.
+        if not session or not session.is_active or session.report_sent:
+            return
+
+        logger.info(f"Bot was disconnected from {channel.name}, ending the practice session")
+        session.is_active = False
+
+        # Stop the conversation wherever it is (mid-sentence, mid-reply, listening)
+        if session.task and not session.task.done():
+            session.task.cancel()
+            await asyncio.gather(session.task, return_exceptions=True)
+
+        if session.transcript_lines and len(session.transcript_lines) > 2:
+            await self._complete_interview(session)
+
+        await self._cleanup_session(session)
+
     async def _cleanup_session(self, session: InterviewSession):
         """Clean up a practice session."""
+        session.is_active = False
         try:
             if session.is_recording and session.connection:
                 try:
@@ -1161,7 +1574,10 @@ class VoiceCog(commands.Cog):
             
             if session.connection and session.connection.is_connected():
                 await session.connection.disconnect()
-            
+
+            if session.live is not None:
+                await session.live.close()
+
             self.bot.active_sessions.pop(session.channel.id, None)
             logger.info(f"Cleaned up session for {session.channel.name}")
             
