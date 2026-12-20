@@ -9,6 +9,7 @@ import os
 import json
 import logging
 import asyncio
+import time
 from typing import Optional
 
 import aiohttp
@@ -102,7 +103,13 @@ class AnalysisService:
             "ANALYSIS_MODEL",
             "google/gemini-3-flash-preview",
         )
-        
+        # The reply limit covers the model's thinking as well as the report. A
+        # reasoning model can spend several thousand tokens thinking about a long
+        # session before it writes a word, so this must be far larger than the
+        # report itself (about 2,000 tokens).
+        self.max_tokens = int(os.getenv("ANALYSIS_MAX_TOKENS", "16000"))
+        self.timeout_seconds = float(os.getenv("ANALYSIS_TIMEOUT_SECONDS", "180"))
+
         if not self.openrouter_key:
             logger.warning("OPENROUTER_API_KEY not set - coaching analysis unavailable")
 
@@ -147,10 +154,12 @@ class AnalysisService:
             return None
 
         max_retries = 3
-        
+        max_tokens = self.max_tokens
+
         for attempt in range(max_retries):
             try:
                 prompt = self.build_prompt(transcript, profile)
+                started = time.monotonic()
 
                 async with aiohttp.ClientSession() as session:
                     payload = {
@@ -162,7 +171,7 @@ class AnalysisService:
                             }
                         ],
                         "temperature": 0.3,
-                        "max_tokens": 4096,
+                        "max_tokens": max_tokens,
                     }
 
                     headers = {
@@ -176,7 +185,7 @@ class AnalysisService:
                         "https://openrouter.ai/api/v1/chat/completions",
                         json=payload,
                         headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=60),
+                        timeout=aiohttp.ClientTimeout(total=self.timeout_seconds),
                     ) as response:
                         if response.status == 520 or response.status >= 500:
                             error_text = await response.text()
@@ -192,8 +201,43 @@ class AnalysisService:
                             return None
 
                         data = await response.json()
-                        response_text = data["choices"][0]["message"]["content"]
-                        
+                        choices = data.get("choices") or []
+                        if not choices:
+                            logger.warning(
+                                f"OpenRouter returned no reply (attempt {attempt + 1}/{max_retries}): "
+                                f"{json.dumps(data.get('error') or data)[:300]}"
+                            )
+                            if attempt < max_retries - 1:
+                                await asyncio.sleep(2 ** attempt)
+                                continue
+                            return None
+
+                        choice = choices[0]
+                        finish_reason = choice.get("finish_reason")
+                        response_text = (choice.get("message") or {}).get("content")
+                        usage = data.get("usage") or {}
+                        thinking = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+                        reply_summary = (
+                            f"finish={finish_reason}, {time.monotonic() - started:.0f}s, "
+                            f"{usage.get('completion_tokens')} of {max_tokens} reply tokens used"
+                            f" ({thinking} on thinking)"
+                        )
+
+                        # Cut off by the reply limit: the report is missing or stops
+                        # mid-way, so it cannot be used. Give the retry more room.
+                        if finish_reason == "length" or not response_text:
+                            logger.warning(
+                                f"Analysis reply unusable (attempt {attempt + 1}/{max_retries}): {reply_summary}"
+                            )
+                            if attempt < max_retries - 1:
+                                if finish_reason == "length":
+                                    max_tokens *= 2
+                                await asyncio.sleep(2 ** attempt)
+                                continue
+                            return None
+
+                        logger.info(f"Analysis reply received: {reply_summary}")
+
                         try:
                             if "```json" in response_text:
                                 json_str = response_text.split("```json")[1].split("```")[0]
@@ -229,8 +273,11 @@ class AnalysisService:
                                 continue
                             return None
 
-            except aiohttp.ClientError as e:
-                logger.warning(f"OpenRouter connection error (attempt {attempt + 1}/{max_retries}): {e}")
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                logger.warning(
+                    f"OpenRouter connection error (attempt {attempt + 1}/{max_retries}): "
+                    f"{type(e).__name__} {e}"
+                )
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue

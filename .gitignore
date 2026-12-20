@@ -19,6 +19,9 @@ venv/
 # Database
 data/*.db
 
+# Logs (contain what users said)
+logs/
+
 # IDE
 .vscode/
 .idea/
